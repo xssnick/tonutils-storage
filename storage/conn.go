@@ -6,11 +6,15 @@ import (
 	"errors"
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
+	"github.com/xssnick/tonutils-go/adnl/quic"
 	"sync"
 	"sync/atomic"
 )
 
 type PeerConnection struct {
+	streamPeer       atomic.Pointer[quic.Peer]
+	capable          atomic.Bool
+	negotiate        sync.Once
 	node             *overlay.Node
 	rldp             overlay.RLDP
 	adnl             adnl.Peer
@@ -67,6 +71,9 @@ func (c *PeerConnection) UseFor(peer *storagePeer) {
 	Logger("[STORAGE_PEER] USING", hex.EncodeToString(c.adnl.GetID()), "FOR", hex.EncodeToString(peer.torrent.BagID))
 
 	c.usedByBags[string(peer.torrent.BagID)] = peer
+	if c.srv != nil && c.srv.quicNet.Load() != nil {
+		c.negotiate.Do(func() { go c.watchQUIC(peer.overlay) })
+	}
 }
 
 func (c *PeerConnection) GetFor(id []byte) *storagePeer {

@@ -29,6 +29,7 @@ type netCapacity struct {
 }
 
 type Server struct {
+	quicNet        atomic.Pointer[storageQUIC]
 	key            ed25519.PrivateKey
 	dht            DHT
 	gate           *adnl.Gateway
@@ -169,6 +170,7 @@ func (s *Server) bootstrapPeer(client adnl.Peer) *PeerConnection {
 		delete(s.bootstrapped, hex.EncodeToString(client.GetID()))
 		s.mx.Unlock()
 		// Close transport state synchronously before returning its memory permits.
+		p.closeQUIC()
 		rl.Close()
 		p.closeUploadSender()
 		p.releaseUploads()
@@ -189,7 +191,7 @@ func answerADNLStorageError(peer *overlay.ADNLWrapper, queryID []byte, err error
 	return nil
 }
 
-func answerRLDPStorageError(peer *overlay.RLDPWrapper, transfer []byte, query *rldp.Query, err error) error {
+func answerRLDPStorageError(peer storageResponder, transfer []byte, query *rldp.Query, err error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -203,6 +205,17 @@ func (s *Server) handleQuery(peer *overlay.ADNLWrapper) func(query *adnl.Message
 	return func(query *adnl.MessageQuery) error {
 		req, over := overlay.UnwrapQuery(query.Data)
 
+		if q, ok := req.(storageCapabilities); ok {
+			ctx, cancel := context.WithTimeout(s.closeCtx, 3*time.Second)
+			defer cancel()
+			if n := s.quicNet.Load(); n != nil && q.Version == 1 {
+				if p := s.GetPeerIfActive(peer.GetID()); p != nil {
+					p.capable.Store(true)
+				}
+				return peer.Answer(ctx, query.ID, storageCapabilities{Version: 1, Port: n.port})
+			}
+			return answerADNLStorageError(peer, query.ID, fmt.Errorf("unsupported storage transport"))
+		}
 		if s.store == nil {
 			return answerADNLStorageError(peer, query.ID, fmt.Errorf("storage is not yet initialized"))
 		}
@@ -270,6 +283,10 @@ func (s *Server) handleQuery(peer *overlay.ADNLWrapper) func(query *adnl.Message
 }
 
 func (s *Server) handleRLDPQuery(peer *overlay.RLDPWrapper) func(transfer []byte, query *rldp.Query) error {
+	return s.storageHandler(peer.GetADNL().GetID(), peer)
+}
+
+func (s *Server) storageHandler(adnlId []byte, peer storageResponder) func([]byte, *rldp.Query) error {
 	return func(transfer []byte, query *rldp.Query) error {
 		req, over := overlay.UnwrapQuery(query.Data)
 
@@ -286,8 +303,6 @@ func (s *Server) handleRLDPQuery(peer *overlay.RLDPWrapper) func(transfer []byte
 		if !isDow && !isUpl {
 			return answerRLDPStorageError(peer, transfer, query, fmt.Errorf("bag %s is not active", hex.EncodeToString(t.BagID)))
 		}
-
-		adnlId := peer.GetADNL().GetID()
 
 		var sesId *int64
 		var updateSesId *int64
@@ -385,7 +400,11 @@ func (s *Server) handleRLDPQuery(peer *overlay.RLDPWrapper) func(transfer []byte
 			uploadedBytes := uint64(len(pc.Data))
 			lease.setOnComplete(func() { t.UpdateUploadedPeer(stPeer, uploadedBytes) })
 
-			err = lease.sendAnswer(ctx, query.MaxAnswerSize, query.Timeout, query.ID, transfer, pc)
+			if stream, ok := peer.(*streamAnswer); ok {
+				err = stream.sendPiece(lease, pc)
+			} else {
+				err = lease.sendAnswer(ctx, query.MaxAnswerSize, query.Timeout, query.ID, transfer, pc)
+			}
 			if err != nil {
 				Logger("[STORAGE] FAIL ANSWER PIECE", q.PieceID, hex.EncodeToString(adnlId), "TIME", time.Since(tm).String())
 
@@ -500,6 +519,17 @@ func (t *Torrent) routeIncomingSessionUpdate(peer *storagePeer, adnlID []byte, u
 		Logger("UPDATE SESSION MISSMATCH", update.sessionID, currentSessionID, hex.EncodeToString(adnlID), hex.EncodeToString(t.BagID))
 		return fmt.Errorf("session id mismatch")
 	}
+	var digest []byte
+	if peer.conn != nil && peer.conn.capable.Load() && update.seqno > 0 {
+		var err error
+		digest, err = tl.Hash(AddUpdate{SessionID: update.sessionID, Seqno: update.seqno, Update: update.update})
+		if err != nil {
+			return err
+		}
+		if update.seqno == atomic.LoadInt64(&peer.session.remoteSeqno) && bytes.Equal(digest, peer.session.lastApplied) {
+			return nil
+		}
+	}
 	if !peer.session.acceptRemoteSeqno(update.seqno) {
 		Logger("UPDATE SESSION STALE SEQNO", update.seqno, hex.EncodeToString(adnlID), hex.EncodeToString(t.BagID))
 		return fmt.Errorf("stale session update seqno")
@@ -512,7 +542,12 @@ func (t *Torrent) routeIncomingSessionUpdate(peer *storagePeer, adnlID []byte, u
 		Logger("[STORAGE] NODE HAS NEW PIECES", hex.EncodeToString(adnlID))
 	}
 
-	return peer.applySessionUpdate(update.update)
+	peer.session.lastApplied = nil
+	if err := peer.applySessionUpdate(update.update); err != nil {
+		return err
+	}
+	peer.session.lastApplied = digest
+	return nil
 }
 
 func selectIncomingSessionID(conn *PeerConnection, bagID []byte, updateSesId *int64) *int64 {
@@ -682,12 +717,27 @@ func clampDuration(v, max time.Duration) time.Duration {
 	return v
 }
 
+func (p *storagePeer) sendUpdate(ctx context.Context, attempt peerSessionAttempt, up AddUpdate) error {
+	if !p.isSessionAttemptCurrent(attempt) {
+		return errStaleSessionAttempt
+	}
+	var ok Ok
+	attemptedQUIC, err := p.conn.queryWithTransport(ctx, 1<<20, overlay.WrapQuery(p.overlay, up), &ok)
+	_, incremental := up.Update.(UpdateHavePieces)
+	if err != nil && attemptedQUIC && !incremental {
+		p.closeSessionAttempt(attempt)
+	}
+	return err
+}
+
 func (p *storagePeer) updateInitPieces(ctx context.Context) error {
 	attempt := p.currentSessionAttempt(ctx)
 	return p.sendInitPieces(ctx, attempt)
 }
 
 func (p *storagePeer) sendInitPieces(ctx context.Context, attempt peerSessionAttempt) error {
+	p.updateMx.Lock()
+	defer p.updateMx.Unlock()
 	if !p.isSessionAttemptCurrent(attempt) {
 		return errStaleSessionAttempt
 	}
@@ -733,13 +783,11 @@ func (p *storagePeer) sendInitPieces(ctx context.Context, attempt peerSessionAtt
 			},
 		}
 
-		var updRes Ok
-
 		err := p.conn.withInitControlQueueSlot(ctx, true, func() error {
 			ctxReq, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 
-			return p.conn.rldp.DoQuery(ctxReq, 1<<20, overlay.WrapQuery(p.overlay, up), &updRes)
+			return p.sendUpdate(ctxReq, attempt, up)
 		})
 		if err != nil {
 			Logger("[STORAGE] FAILED TO SEND UPDATE INIT", i, hex.EncodeToString(p.conn.adnl.GetID()), attempt.id, err.Error())
@@ -754,34 +802,52 @@ func (p *storagePeer) sendInitPieces(ctx context.Context, attempt peerSessionAtt
 	return nil
 }
 
+type pendingHaveUpdate struct {
+	update     AddUpdate
+	nextCursor uint64
+}
+
 func (p *storagePeer) updateHavePieces(ctx context.Context) error {
+	p.updateMx.Lock()
+	defer p.updateMx.Unlock()
 	attempt := p.currentSessionAttempt(ctx)
 	for {
+		p.sessionMx.Lock()
 		if !p.isSessionAttemptCurrent(attempt) {
+			p.sessionMx.Unlock()
 			return nil
 		}
-
-		cursor := atomic.LoadUint64(&p.lastSentNewPiecesPos)
-		have, nextCursor := p.torrent.getNewPiecesSince(cursor, maxNewPiecesPerRequest)
-		if len(have) == 0 {
-			return nil
+		pending := p.session.pendingHave
+		p.sessionMx.Unlock()
+		if pending == nil {
+			cursor := atomic.LoadUint64(&p.lastSentNewPiecesPos)
+			have, nextCursor := p.torrent.getNewPiecesSince(cursor, maxNewPiecesPerRequest)
+			if len(have) == 0 {
+				return nil
+			}
+			pending = &pendingHaveUpdate{
+				update: AddUpdate{
+					SessionID: attempt.id,
+					Seqno:     atomic.AddInt64(&p.session.sessionSeqno, 1),
+					Update:    UpdateHavePieces{PieceIDs: have},
+				},
+				nextCursor: nextCursor,
+			}
 		}
-
-		up := AddUpdate{
-			SessionID: attempt.id,
-			Seqno:     atomic.AddInt64(&p.session.sessionSeqno, 1),
-			Update: UpdateHavePieces{
-				PieceIDs: have,
-			},
-		}
-
-		var updRes Ok
 
 		err := p.conn.withControlQueueSlot(ctx, false, func() error {
 			ctxReq, cancel := context.WithTimeout(ctx, 7*time.Second)
 			defer cancel()
 
-			return p.conn.rldp.DoQuery(ctxReq, 1<<20, overlay.WrapQuery(p.overlay, up), &updRes)
+			err := p.sendUpdate(ctxReq, attempt, pending.update)
+			if err != nil && p.conn.capable.Load() {
+				p.sessionMx.Lock()
+				if p.isSessionAttemptCurrent(attempt) {
+					p.session.pendingHave = pending
+				}
+				p.sessionMx.Unlock()
+			}
+			return err
 		})
 		if err != nil {
 			Logger("[STORAGE] FAILED TO SEND UPDATE HAVE", hex.EncodeToString(p.conn.adnl.GetID()), attempt.id, err.Error())
@@ -793,13 +859,16 @@ func (p *storagePeer) updateHavePieces(ctx context.Context) error {
 			p.sessionMx.Unlock()
 			return nil
 		}
-		atomic.StoreUint64(&p.lastSentNewPiecesPos, nextCursor)
+		p.session.pendingHave = nil
+		atomic.StoreUint64(&p.lastSentNewPiecesPos, pending.nextCursor)
 		p.sessionMx.Unlock()
 		p.torrent.compactNewPieces()
 	}
 }
 
 func (p *storagePeer) updateState(ctx context.Context) error {
+	p.updateMx.Lock()
+	defer p.updateMx.Unlock()
 	attempt := p.currentSessionAttempt(ctx)
 	if !p.isSessionAttemptCurrent(attempt) {
 		return errStaleSessionAttempt
@@ -817,12 +886,11 @@ func (p *storagePeer) updateState(ctx context.Context) error {
 		},
 	}
 
-	var res Ok
 	err := p.conn.withControlQueueSlot(ctx, true, func() error {
 		ctxReq, cancel := context.WithTimeout(ctx, 7*time.Second)
 		defer cancel()
 
-		return p.conn.rldp.DoQuery(ctxReq, 1<<20, overlay.WrapQuery(p.overlay, up), &res)
+		return p.sendUpdate(ctxReq, attempt, up)
 	})
 	if err != nil {
 		Logger("[STORAGE] FAILED TO SEND UPDATE STATE", hex.EncodeToString(p.conn.adnl.GetID()), err.Error())
@@ -972,7 +1040,9 @@ func (s *Server) checkAndUpdateBagDHT(ctx context.Context, torrent *Torrent, isS
 
 func (s *Server) Stop() {
 	s.closer()
-	return
+	if n := s.quicNet.Swap(nil); n != nil {
+		n.close()
+	}
 }
 
 func (t *Torrent) addNode(node overlay.Node) {
@@ -1164,7 +1234,7 @@ func (p *storagePeer) prepareTorrentInfo(ctx context.Context) error {
 			infCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 
-			return p.conn.rldp.DoQuery(infCtx, 1<<25, overlay.WrapQuery(p.overlay, &GetTorrentInfo{}), &res)
+			return p.conn.query(infCtx, 1<<25, overlay.WrapQuery(p.overlay, &GetTorrentInfo{}), &res)
 		})
 		if err != nil {
 			Logger("[STORAGE] ERR ", err.Error(), " REQUESTING TORRENT INFO FROM", hex.EncodeToString(p.nodeId), p.nodeAddr, "FOR", hex.EncodeToString(p.torrent.BagID))

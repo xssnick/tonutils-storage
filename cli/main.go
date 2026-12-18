@@ -64,6 +64,8 @@ var (
 	ListenThreads       = flag.Int("threads", 0, "Listen threads")
 	CachedFD            = flag.Int("fd-cache-limit", 800, "Set max open files limit")
 	ForcePieceSize      = flag.Int("force-piece-size", 0, "Set piece size for bag creation, automatically chosen when flag is not set")
+	DisableQUIC         = flag.Bool("disable-quic", false, "Use RLDP2 only for storage")
+	QUICListen          = flag.String("quic-listen", ":0", "UDP listen address for storage QUIC")
 	EnableTunnel        = flag.Bool("enable-tunnel", false, "Enable tunnel mode, to host files with no public ip (should be configured first)")
 	DHTParallelism      = flag.Int("dht-parallelism", 20, "Base workers for DHT lookup/search; seed refresh scales separately")
 	PprofEnableAddr     = flag.String("pprof-addr", "", "Enable pprof HTTP server for performance profiling on specified addr")
@@ -330,6 +332,11 @@ func main() {
 	}
 
 	srv := storage.NewServer(dhtClient, gate, cfg.Key, serverMode, *DHTParallelism)
+	if !*DisableQUIC && !*EnableTunnel {
+		if err := srv.EnableQUIC(*QUICListen); err != nil {
+			log.Warn().Err(err).Msg("Storage QUIC unavailable")
+		}
+	}
 	Connector = storage.NewConnector(srv)
 	if *LimitDownload > 0 {
 		Connector.SetDownloadLimit(uint64(*LimitDownload))

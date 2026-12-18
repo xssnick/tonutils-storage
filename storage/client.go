@@ -76,6 +76,8 @@ type peerSessionState struct {
 	remoteWillUpload   int32
 	remoteWantDownload int32
 	remoteSeqno        int64
+	lastApplied        []byte
+	pendingHave        *pendingHaveUpdate
 
 	initScheduledGen uint64
 }
@@ -113,6 +115,7 @@ type storagePeer struct {
 
 	piecesMx      sync.RWMutex
 	sessionMx     sync.Mutex
+	updateMx      sync.Mutex
 	prepareInfoMx sync.Mutex
 
 	fails  int32
@@ -324,6 +327,8 @@ func (s *peerSessionState) resetForReinit(sessionID int64, now time.Time) uint64
 	atomic.StoreInt64(&s.sessionId, sessionID)
 	atomic.StoreInt64(&s.sessionSeqno, 0)
 	atomic.StoreInt64(&s.remoteSeqno, 0)
+	s.lastApplied = nil
+	s.pendingHave = nil
 	generation := atomic.AddUint64(&s.sessionGen, 1)
 	atomic.StoreInt64(&s.lastInitChunkAt, 0)
 	s.resetRemoteState()
@@ -1031,7 +1036,7 @@ func (p *storagePeer) downloadPiece(ctx context.Context, id uint32) (*Piece, int
 	var piece Piece
 	err := func() error {
 		err := p.conn.withDataQueueSlot(ctx, true, func() error {
-			err := p.conn.rldp.DoQuery(ctx, 4096+uint64(info.PieceSize)*2, overlay.WrapQuery(p.overlay, &GetPiece{int32(id)}), &piece)
+			err := p.conn.query(ctx, 4096+uint64(info.PieceSize)*2, overlay.WrapQuery(p.overlay, &GetPiece{int32(id)}), &piece)
 			if err != nil {
 				return fmt.Errorf("failed to query piece %d. err: %w", id, err)
 			}

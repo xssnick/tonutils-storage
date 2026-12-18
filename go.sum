@@ -88,6 +88,8 @@ github.com/ton-blockchain/adnl-tunnel v0.2.1 h1:mt58QLdd+G4sAr8FPMFG22NQWP0G3tif
 github.com/ton-blockchain/adnl-tunnel v0.2.1/go.mod h1:dMwZBbL94Qb66LYQEtnZ68aaZrQJxMvXHaDzCLujF8Y=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e h1:JVG44RsyaB9T2KIHavMF/ppJZNG9ZpyihvCd0w101no=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
+github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32 h1:59QoMns49v12+KnsEfGnmiEWaj+9OhTUh1Roon0bpW4=
+github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32/go.mod h1:e+7c+V0mRRcFrHULuyBFUeTYm6Fu0A7jXfUKi67bMfE=
 github.com/xssnick/raptorq v1.6.0 h1:L9DMwfdyBasLWBI4rIWmJGIpvVhA6Syx7/B4LugONy0=
 github.com/xssnick/raptorq v1.6.0/go.mod h1:mo5n6T4yaqZkNVMWonRuMS0tcyD4XQ6PwwTjaY3ZwQY=
 github.com/xssnick/ton-payment-network v1.3.1 h1:cTznym+dTxqwRBbpFFoXdY5WEfccJxXDLG0Vd5LD+R0=
