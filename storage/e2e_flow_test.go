@@ -533,10 +533,48 @@ func newLoopbackPeerConnection(id []byte, remoteID []byte, remoteKey ed25519.Pub
 }
 
 func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
+	runStorageFlow(t, "legacy", 4096, 64<<10)
+}
+
+type observedRLDP struct {
+	overlay.RLDP
+	before func(context.Context, tl.Serializable)
+}
+
+func (o observedRLDP) DoQuery(ctx context.Context, limit uint64, query, result tl.Serializable) error {
+	req, _ := overlay.UnwrapQuery(query)
+	o.before(ctx, req)
+	return o.RLDP.DoQuery(ctx, limit, query, result)
+}
+
+func TestStorageTransports(t *testing.T) {
+	for _, mode := range []string{"quic", "seedOnly", "downOnly", "blocked", "lostACK", "large", "baseline", "cold", "cut", "streamTimeout"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "baseline" || mode == "cold" {
+				runStorageFlow(t, mode, 256<<10, 4<<20)
+				return
+			}
+			if mode == "large" {
+				runStorageFlow(t, mode, 8<<20, 8<<20)
+				return
+			}
+			runStorageFlow(t, mode, 64<<10, 1<<20)
+		})
+	}
+}
+
+type storageTestNode struct {
+	srv   *Server
+	store *e2eStorage
+	tor   *Torrent
+}
+
+func newStoragePair(t *testing.T, pieceSize uint32, size int) (storageTestNode, storageTestNode, []byte) {
+	t.Helper()
 	seedDir := t.TempDir()
 	downloadDir := t.TempDir()
 
-	source := make([]byte, 64*1024+137)
+	source := make([]byte, size)
 	for i := range source {
 		source[i] = byte((i*31 + 17) % 251)
 	}
@@ -560,12 +598,12 @@ func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
 	if err = seedGate.StartServer(fmt.Sprintf("127.0.0.1:%d", seedPort), 1); err != nil {
 		t.Fatalf("failed to start seeder gateway: %v", err)
 	}
-	defer seedGate.Close()
+	t.Cleanup(func() { seedGate.Close() })
 
 	seedSrv := NewServer(nil, seedGate, seedKey, false, 1)
-	defer seedSrv.Stop()
+	t.Cleanup(seedSrv.Stop)
 
-	seedStore := newE2EStorage(4096)
+	seedStore := newE2EStorage(pieceSize)
 	seedConnector := NewConnector(seedSrv)
 	seedSrv.SetStorage(seedStore)
 
@@ -601,12 +639,12 @@ func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
 	if err = downGate.StartClient(1); err != nil {
 		t.Fatalf("failed to start downloader gateway client: %v", err)
 	}
-	defer downGate.Close()
+	t.Cleanup(func() { downGate.Close() })
 
 	downSrv := NewServer(nil, downGate, downKey, false, 1)
-	defer downSrv.Stop()
+	t.Cleanup(downSrv.Stop)
 
-	downStore := newE2EStorage(4096)
+	downStore := newE2EStorage(pieceSize)
 	downConnector := NewConnector(downSrv)
 	downSrv.SetStorage(downStore)
 
@@ -618,10 +656,51 @@ func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
 		t.Fatalf("failed to register downloader torrent: %v", err)
 	}
 
+	t.Cleanup(func() {
+		downTorrent.Stop()
+		seedTorrent.Stop()
+		downTorrent.Wait()
+		seedTorrent.Wait()
+	})
+	return storageTestNode{seedSrv, seedStore, seedTorrent}, storageTestNode{downSrv, downStore, downTorrent}, source
+}
+
+func runStorageFlow(t *testing.T, mode string, pieceSize uint32, size int) {
+	seed, down, source := newStoragePair(t, pieceSize, size+137)
+	seedSrv, downSrv := seed.srv, down.srv
+	seedTorrent, downTorrent := seed.tor, down.tor
+	warm := mode == "streamTimeout" || mode == "cut" || mode == "quic" || mode == "large" || mode == "lostACK"
+	if warm || mode == "cold" || mode == "seedOnly" || mode == "blocked" {
+		if err := seedSrv.EnableQUIC("127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if warm || mode == "cold" || mode == "downOnly" || mode == "blocked" {
+		if err := downSrv.EnableQUIC("127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "blocked" {
+		seedSrv.quicNet.Load().socket.Close()
+		downSrv.quicNet.Load().socket.Close()
+	}
+	var first atomic.Int64
+	started := time.Now()
+	var cut atomic.Bool
+	var verified sync.Map
+	var fallbackPieces atomic.Int32
 	doneCh := make(chan DownloadResult, 1)
 	errCh := make(chan error, 1)
-	if err = downTorrent.startDownload(func(event Event) {
+	if err := downTorrent.startDownload(func(event Event) {
 		switch event.Name {
+		case EventPieceDownloaded:
+			first.CompareAndSwap(0, int64(time.Since(started)))
+			if mode == "cut" {
+				verified.Store(event.Value, true)
+			}
+			if mode == "cut" && cut.CompareAndSwap(false, true) {
+				downSrv.GetPeerIfActive(seedSrv.GetID()).closeQUIC()
+			}
 		case EventDone:
 			select {
 			case doneCh <- event.Value.(DownloadResult):
@@ -637,12 +716,62 @@ func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
 		t.Fatalf("failed to start downloader flow: %v", err)
 	}
 
-	seedNode, err := overlay.NewNode(seedTorrent.BagID, seedKey)
+	seedNode, err := overlay.NewNode(seedTorrent.BagID, seedSrv.key)
 	if err != nil {
 		t.Fatalf("failed to build overlay node: %v", err)
 	}
-	addrs := seedGate.GetAddressList()
+	addrs := seedSrv.gate.GetAddressList()
 
+	var calls sync.Map
+	var dropped atomic.Bool
+	if warm {
+		addr, err := address.DialString(addrs.Addresses[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ax, err := downSrv.gate.RegisterClient(addr, seedSrv.key.Public().(ed25519.PublicKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := downSrv.bootstrapPeer(ax)
+		if mode == "cut" || mode == "streamTimeout" {
+			conn.rldp = observedRLDP{conn.rldp, func(_ context.Context, req tl.Serializable) {
+				if mode == "streamTimeout" {
+					t.Errorf("unexpected RLDP2 query on a live QUIC connection: %T", req)
+					return
+				}
+				if piece, ok := req.(*GetPiece); ok {
+					fallbackPieces.Add(1)
+					if _, ok := verified.Load(uint32(piece.PieceID)); ok {
+						t.Errorf("requested verified piece %d again", piece.PieceID)
+					}
+				}
+			}}
+		}
+		conn.negotiate.Do(func() { go conn.watchQUIC(seedNode.Overlay) })
+		waitUntil(t, 5*time.Second, func() bool {
+			remote := seedSrv.GetPeerIfActive(downSrv.GetID())
+			return remote != nil && remote.readyQUIC() != nil && conn.readyQUIC() != nil
+		}, "QUIC handshake")
+		for side, c := range map[string]*PeerConnection{"seed": seedSrv.GetPeerIfActive(downSrv.GetID()), "down": conn} {
+			c.readyQUIC().SetQueryHandler(func(ctx context.Context, b []byte) ([]byte, error) {
+				var h overlay.Query
+				rest, _ := tl.Parse(&h, b, true)
+				var req tl.Serializable
+				_, _ = tl.Parse(&req, rest, true)
+				u, update := req.(AddUpdate)
+				if update {
+					req = u.Update
+				}
+				calls.Store(fmt.Sprintf("%s/%T", side, req), true)
+				data, err := c.handleStream(ctx, b)
+				if mode == "lostACK" && update && side == "seed" && err == nil && dropped.CompareAndSwap(false, true) {
+					return nil, fmt.Errorf("drop ACK")
+				}
+				return data, err
+			})
+		}
+	}
 	connectCtx, cancelConnect := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelConnect()
 	if err = downSrv.ConnectToNode(connectCtx, downTorrent, seedNode, &addrs); err != nil {
@@ -664,7 +793,130 @@ func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
 		t.Fatal("timeout waiting for download completion")
 	}
 
-	downloadedPath := filepath.Join(downloadDir, sourceName)
+	t.Logf("first=%s total=%s useful=%.2f MiB/s", time.Duration(first.Load()), time.Since(started), float64(len(source))/(1<<20)/time.Since(started).Seconds())
+	if mode == "lostACK" && !dropped.Load() {
+		t.Fatal("ACK was not dropped")
+	}
+	if mode == "cut" {
+		if !cut.Load() || fallbackPieces.Load() == 0 {
+			t.Fatal("did not interrupt transfer")
+		}
+		waitUntil(t, 6*time.Second, func() bool { return downSrv.GetPeerIfActive(seedSrv.GetID()).readyQUIC() != nil }, "QUIC reconnection")
+	}
+	if mode == "quic" || mode == "large" {
+		for _, p := range []*storagePeer{downTorrent.GetPeer(seedSrv.GetID()).peer, seedTorrent.GetPeer(downSrv.GetID()).peer} {
+			if err := p.updateState(connectCtx); err != nil {
+				t.Fatal(err)
+			}
+			p.torrent.enqueueNewPiece(0)
+			if err := p.updateHavePieces(connectCtx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, key := range []string{"seed/storage.GetPiece", "seed/storage.GetTorrentInfo", "seed/storage.UpdateInit", "down/storage.UpdateInit", "seed/storage.UpdateState", "down/storage.UpdateState", "seed/storage.UpdateHavePieces", "down/storage.UpdateHavePieces"} {
+			if _, ok := calls.Load(key); !ok {
+				t.Errorf("missing QUIC %s", key)
+			}
+		}
+	}
+	if mode == "quic" || mode == "streamTimeout" {
+		id := bytes.Repeat([]byte{7}, 32)
+		session := int64(101)
+		makePeer := func(db *e2eStorage, connector NetConnector, c *PeerConnection) *storagePeer {
+			tor := NewTorrent(t.TempDir(), db, connector)
+			tor.BagID = id
+			tor.Info = &TorrentInfo{PieceSize: 1, FileSize: (maxPiecesBytesPerRequest + 1) * 8}
+			tor.pieceMask = bytes.Repeat([]byte{0xff}, maxPiecesBytesPerRequest+1)
+			activateTorrent(tor, true)
+			t.Cleanup(tor.pause)
+			if err := db.SetTorrent(tor); err != nil {
+				t.Fatal(err)
+			}
+			p, _ := tor.prepareStoragePeer(id, nil, c, &session)
+			return p
+		}
+		sender := makePeer(down.store, downTorrent.GetConnector(), downSrv.GetPeerIfActive(seedSrv.GetID()))
+		receiver := makePeer(seed.store, seedTorrent.GetConnector(), seedSrv.GetPeerIfActive(downSrv.GetID()))
+		applied := make(chan struct{}, 1)
+		resume := make(chan struct{})
+		shared := sender.conn.readyQUIC()
+		var attempts atomic.Int32
+		receiver.conn.readyQUIC().SetQueryHandler(func(ctx context.Context, b []byte) ([]byte, error) {
+			if mode == "streamTimeout" {
+				var header overlay.Query
+				rest, parseErr := tl.Parse(&header, b, true)
+				var piece GetPiece
+				if parseErr == nil && bytes.Equal(header.Overlay, seedNode.Overlay) {
+					if _, parseErr = tl.Parse(&piece, rest, true); parseErr == nil {
+						switch piece.PieceID {
+						case 0:
+							time.Sleep(2 * time.Millisecond)
+						case 1:
+							switch attempts.Add(1) {
+							case 1:
+								<-ctx.Done()
+								return nil, ctx.Err()
+							case 2:
+								return nil, fmt.Errorf("reset one stream")
+							}
+						}
+					}
+				}
+			}
+			data, err := receiver.conn.handleStream(ctx, b)
+			if err == nil && len(b) >= 36 && bytes.Equal(b[4:36], id) && dropped.CompareAndSwap(false, true) {
+				applied <- struct{}{}
+				select {
+				case <-resume:
+					if mode == "streamTimeout" {
+						return data, err
+					}
+				case <-ctx.Done():
+				}
+				return nil, fmt.Errorf("lost snapshot ACK")
+			}
+			return data, err
+		})
+		done := make(chan error, 1)
+		go func() { done <- sender.updateInitPieces(connectCtx) }()
+		select {
+		case <-applied:
+		case <-time.After(3 * time.Second):
+			t.Fatal("snapshot never arrived")
+		}
+		primary := downTorrent.GetPeer(seedSrv.GetID()).peer
+		if mode == "streamTimeout" {
+			fetch := NewPreFetcher(connectCtx, downTorrent, nil, 1, []byte{1, 1})
+			defer fetch.Stop()
+			for id := uint32(0); id < 2; id++ {
+				data, _, fetchErr := fetch.WaitGet(connectCtx, id)
+				if fetchErr != nil {
+					t.Fatal(fetchErr)
+				}
+				want, readErr := seedTorrent.GetPiece(id)
+				if readErr != nil || !bytes.Equal(data, want.Data) {
+					t.Fatalf("piece %d mismatch: %v", id, readErr)
+				}
+				fetch.Free(id)
+			}
+			if attempts.Load() != 3 || shared == nil || primary.conn.readyQUIC() != shared {
+				t.Errorf("piece attempts=%d, shared QUIC connection preserved=%v", attempts.Load(), primary.conn.readyQUIC() == shared)
+			}
+		} else {
+			err = primary.updateState(connectCtx)
+		}
+		close(resume)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		if atomic.LoadInt64(&receiver.session.remoteSeqno) != 2 || atomic.LoadInt32(&receiver.session.remoteInitComplete) != 1 || atomic.LoadUint32(&receiver.knownPieces) != receiver.torrent.Info.PiecesNum() {
+			t.Fatal("snapshot did not resume at second chunk")
+		}
+	}
+	downloadedPath := filepath.Join(downTorrent.Path, "payload.bin")
 	got, err := os.ReadFile(downloadedPath)
 	if err != nil {
 		t.Fatalf("failed to read downloaded file: %v", err)
@@ -686,11 +938,6 @@ func TestE2E_TwoNodeDownloadFlow(t *testing.T) {
 		defer seedSrv.uploadBudget.mx.Unlock()
 		return seedSrv.uploadBudget.used == 0
 	}, "seeder to return upload memory after final completion ACKs")
-
-	downTorrent.Stop()
-	seedTorrent.Stop()
-	downTorrent.Wait()
-	seedTorrent.Wait()
 }
 
 func TestLoopback_TwoNodeDownloadFlow(t *testing.T) {

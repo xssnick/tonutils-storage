@@ -174,3 +174,35 @@ func TestUploadBudgetBoundsPeerAndServerBytes(t *testing.T) {
 		t.Fatalf("global upload memory leaked %d bytes", used)
 	}
 }
+
+func TestQUICUploadLeaseFollowsStream(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		c := &PeerConnection{srv: &Server{}}
+		lease, err := c.reserveUpload(make([]byte, 32), 4096, time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var counted atomic.Bool
+		lease.setOnComplete(func() { counted.Store(true) })
+		ctx, finish := context.WithCancelCause(t.Context())
+		response := streamAnswer{ctx: ctx}
+		if err = response.sendPiece(lease, &Piece{Data: make([]byte, 4096)}); err != nil {
+			t.Fatal(err)
+		}
+		if reset {
+			c.releaseUploads()
+		}
+		if uploadBytes(c) == 0 || counted.Load() {
+			t.Fatal("upload retired before stream completion")
+		}
+		if reset {
+			finish(context.DeadlineExceeded)
+		} else {
+			finish(nil)
+		}
+		waitUntil(t, time.Second, func() bool { return uploadBytes(c) == 0 && (reset || counted.Load()) }, "stream release")
+		if counted.Load() == reset {
+			t.Fatal("incorrect stream completion accounting")
+		}
+	}
+}

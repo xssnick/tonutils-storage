@@ -1419,3 +1419,27 @@ func TestStoragePeerPingWithRetry_RetriesTransientFailures(t *testing.T) {
 		t.Fatalf("expected %d ping attempts, got %d", sessionPingAttempts, got)
 	}
 }
+
+func TestRLDPUpdateRetryWithoutReadyQUIC(t *testing.T) {
+	peer, rl := newInitSnapshotTestPeer([]byte{0})
+	peer.conn.capable.Store(true)
+	peer.torrent.enqueueNewPiece(3)
+	transient := errors.New("temporary RLDP failure")
+	rl.onQuery = func(_, _ tl.Serializable) error { return transient }
+	if err := peer.updateHavePieces(t.Context()); !errors.Is(err, transient) {
+		t.Fatalf("unexpected first result: %v", err)
+	}
+	if peer.closerCtx.Err() != nil || peer.conn.GetFor(peer.torrent.BagID) != peer {
+		t.Fatal("RLDP-only failure closed the bag session")
+	}
+	if peer.lastSentNewPiecesPos != 0 {
+		t.Fatal("failed update advanced cursor")
+	}
+	rl.onQuery = nil
+	if err := peer.updateHavePieces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rl.queries) != 1 || peer.lastSentNewPiecesPos != 1 {
+		t.Fatal("retry did not commit the pending piece")
+	}
+}
